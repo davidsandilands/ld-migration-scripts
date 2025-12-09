@@ -80,6 +80,56 @@ async function main() {
         if (flag.tags && flag.tags.length > 0) {
           console.log(`     Tags: ${flag.tags.join(', ')}`);
         }
+        
+        // Show environment-specific configurations if present
+        if ('environments' in flag && flag.environments && typeof flag.environments === 'object') {
+          const envs = flag.environments as Record<string, any>;
+          const envKeys = Object.keys(envs);
+          if (envKeys.length > 0) {
+            console.log(`     Environments:`);
+            for (const envKey of envKeys) {
+              const envConfig = envs[envKey];
+              console.log(`       ${envKey}:`);
+              console.log(`         On: ${envConfig.on ? 'true' : 'false'}`);
+              
+              // Show fallthrough
+              if (envConfig.fallthrough) {
+                if (envConfig.fallthrough.variation !== undefined) {
+                  console.log(`         Fallthrough: variation ${envConfig.fallthrough.variation}`);
+                } else if (envConfig.fallthrough.rollout) {
+                  const rollout = envConfig.fallthrough.rollout;
+                  const totalWeight = rollout.variations.reduce((sum: number, v: any) => sum + v.weight, 0);
+                  const percentages = rollout.variations.map((v: any) => {
+                    const pct = Math.round((v.weight / totalWeight) * 100);
+                    return `variation ${v.variation}: ${pct}%`;
+                  });
+                  console.log(`         Fallthrough: ${percentages.join(', ')}`);
+                }
+              }
+              
+              // Show rules
+              if (envConfig.rules && envConfig.rules.length > 0) {
+                console.log(`         Rules: ${envConfig.rules.length}`);
+                envConfig.rules.forEach((rule: any, idx: number) => {
+                  const clauseDesc = rule.clauses.map((c: any) => 
+                    `${c.attribute} ${c.op} ${JSON.stringify(c.values)}`
+                  ).join(' AND ');
+                  
+                  if (rule.variation !== undefined) {
+                    console.log(`           Rule ${idx + 1}: ${clauseDesc} → variation ${rule.variation}`);
+                  } else if (rule.rollout) {
+                    const totalWeight = rule.rollout.variations.reduce((sum: number, v: any) => sum + v.weight, 0);
+                    const percentages = rule.rollout.variations.map((v: any) => {
+                      const pct = Math.round((v.weight / totalWeight) * 100);
+                      return `variation ${v.variation}: ${pct}%`;
+                    });
+                    console.log(`           Rule ${idx + 1}: ${clauseDesc} → ${percentages.join(', ')}`);
+                  }
+                });
+              }
+            }
+          }
+        }
       }
       
       console.log(`\n✅ Dry run completed. ${flags.length} flags would be created.`);

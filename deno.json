@@ -22,6 +22,7 @@
     "revert": "deno run --allow-net --allow-read --allow-write src/scripts/launchdarkly-migrations/revert_migration.ts",
     "estimate-migration-time": "deno run --allow-net --allow-read --allow-write src/scripts/launchdarkly-migrations/estimate_migration_time.ts",
     "import-flags": "deno run --allow-net --allow-read --allow-write src/scripts/third-party-migrations/import_flags_from_external.ts",
+    "export-posthog": "deno run --allow-net --allow-read --allow-write src/scripts/third-party-migrations/providers/posthog/export_from_posthog.ts",
     "version:show": "./scripts/check-version.sh",
     "version:bump:patch": "./scripts/bump-version.sh patch",
     "version:bump:minor": "./scripts/bump-version.sh minor",
