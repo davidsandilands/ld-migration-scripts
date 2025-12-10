@@ -17,13 +17,116 @@ export async function delay(ms: number) {
   await new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// ==================== Smart Rate Limiter ====================
+
+interface RateLimitState {
+  globalRemaining: number;
+  routeRemaining: number;
+  resetTime: number;  // epoch ms when limit resets
+  lastUpdated: number;
+}
+
+// Track rate limits per route category
+const rateLimitState: Map<string, RateLimitState> = new Map();
+
+// Threshold: when remaining requests fall below this, start waiting proactively
+const PROACTIVE_THRESHOLD = 3;
+
+// Minimum delay between requests even when not rate limited (ms)
+const MIN_REQUEST_SPACING = 50;
+
+/**
+ * Extracts rate limit information from response headers
+ */
+function extractRateLimitHeaders(response: Response): Partial<RateLimitState> {
+  const headers = response.headers;
+  const state: Partial<RateLimitState> = {};
+  
+  // Check for various rate limit header formats LaunchDarkly uses
+  const globalRemaining = headers.get('x-ratelimit-global-remaining');
+  const routeRemaining = headers.get('x-ratelimit-route-remaining') || headers.get('x-ratelimit-remaining');
+  const resetTime = headers.get('x-ratelimit-reset');
+  const retryAfter = headers.get('retry-after');
+  
+  if (globalRemaining) {
+    state.globalRemaining = parseInt(globalRemaining, 10);
+  }
+  
+  if (routeRemaining) {
+    state.routeRemaining = parseInt(routeRemaining, 10);
+  }
+  
+  if (resetTime) {
+    state.resetTime = parseInt(resetTime, 10);
+  } else if (retryAfter) {
+    // retry-after is in seconds, convert to epoch ms
+    state.resetTime = Date.now() + (parseInt(retryAfter, 10) * 1000);
+  }
+  
+  state.lastUpdated = Date.now();
+  
+  return state;
+}
+
+/**
+ * Updates the rate limit state for a route category
+ */
+function updateRateLimitState(routeCategory: string, response: Response): void {
+  const extracted = extractRateLimitHeaders(response);
+  const existing = rateLimitState.get(routeCategory) || {
+    globalRemaining: 100,
+    routeRemaining: 100,
+    resetTime: 0,
+    lastUpdated: 0
+  };
+  
+  rateLimitState.set(routeCategory, {
+    ...existing,
+    ...extracted
+  });
+}
+
+/**
+ * Calculates how long to wait based on current rate limit state
+ */
+function calculateProactiveDelay(routeCategory: string): number {
+  const state = rateLimitState.get(routeCategory);
+  
+  if (!state) {
+    return MIN_REQUEST_SPACING;
+  }
+  
+  const now = Date.now();
+  const remaining = Math.min(state.globalRemaining, state.routeRemaining);
+  
+  // If we have plenty of requests remaining, just use minimum spacing
+  if (remaining > PROACTIVE_THRESHOLD) {
+    return MIN_REQUEST_SPACING;
+  }
+  
+  // If we're low on requests, calculate time until reset
+  if (state.resetTime > now) {
+    const timeUntilReset = state.resetTime - now;
+    // Spread remaining requests across the time until reset
+    const delayPerRequest = remaining > 0 ? Math.ceil(timeUntilReset / remaining) : timeUntilReset;
+    // Add jitter to avoid thundering herd
+    const jitter = Math.floor(Math.random() * 100);
+    return Math.max(delayPerRequest + jitter, MIN_REQUEST_SPACING);
+  }
+  
+  return MIN_REQUEST_SPACING;
+}
+
+/**
+ * Calculates delay when we've been rate limited (429 response)
+ */
 function calculateRateLimitDelay(response: Response): number {
   const now = Date.now();
   const retryAfterHeader = response.headers.get('retry-after');
   const rateLimitResetHeader = response.headers.get('x-ratelimit-reset');
 
   let retryAfter = 0;
-  let rateLmitReset = 0;
+  let rateLimitReset = 0;
 
   if (retryAfterHeader) {
     retryAfter = parseInt(retryAfterHeader, 10) * 1000; // Convert to ms
@@ -31,42 +134,82 @@ function calculateRateLimitDelay(response: Response): number {
 
   if (rateLimitResetHeader) {
     const resetTime = parseInt(rateLimitResetHeader, 10);
-    rateLmitReset = resetTime - now;
+    rateLimitReset = resetTime - now;
   }
                           
-  const delay = Math.max(retryAfter, rateLmitReset);
+  const delayMs = Math.max(retryAfter, rateLimitReset, 1000); // At least 1 second
 
-  // add random jitter
+  // Add random jitter
   const jitter = Math.floor(Math.random() * 100);
-  return delay + jitter;
+  return delayMs + jitter;
 }
 
-export async function rateLimitRequest(req: Request, path: String) {
+/**
+ * Gets the current rate limit state for debugging/logging
+ */
+export function getRateLimitState(routeCategory: string): RateLimitState | undefined {
+  return rateLimitState.get(routeCategory);
+}
+
+/**
+ * Logs rate limit status for a route category
+ */
+export function logRateLimitStatus(routeCategory: string): void {
+  const state = rateLimitState.get(routeCategory);
+  if (state) {
+    const remaining = Math.min(state.globalRemaining, state.routeRemaining);
+    const resetIn = state.resetTime > Date.now() 
+      ? Math.ceil((state.resetTime - Date.now()) / 1000) 
+      : 0;
+    console.log(Colors.gray(`  [Rate Limit] ${routeCategory}: ${remaining} remaining, resets in ${resetIn}s`));
+  }
+}
+
+/**
+ * Smart rate-limited request handler
+ * - Tracks rate limit headers from responses
+ * - Proactively waits when running low on requests
+ * - Handles 429 responses with proper backoff
+ */
+export async function rateLimitRequest(req: Request, routeCategory: string): Promise<Response> {
+  // Proactively wait based on current rate limit state
+  const proactiveDelay = calculateProactiveDelay(routeCategory);
+  if (proactiveDelay > MIN_REQUEST_SPACING) {
+    console.log(Colors.gray(`  Proactive rate limit wait: ${proactiveDelay}ms for ${routeCategory}`));
+  }
+  await delay(proactiveDelay);
+  
   const rateLimitReq = req.clone();
   const res = await fetch(req);
-  let newRes = res;
-  if (res.status == 409 && path == `projects`) {
+  
+  // Update rate limit state from response headers
+  updateRateLimitState(routeCategory, res);
+  
+  // Handle special cases
+  if (res.status === 409 && routeCategory === 'projects') {
     console.warn(Colors.yellow(`It looks like this project has already been created in the destination`));
     console.warn(Colors.yellow(`To avoid errors and possible overwrite, please either:`));
     console.warn(Colors.yellow(`Update your name to a new one, or delete the existing project in the destination instance`));
     Deno.exit(1);
   }
-  if (res.status == 429) {
-    const delay = calculateRateLimitDelay(res);
-    console.log(`Rate Limited for ${req.url} for ${delay}ms`);
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    console.log(`Making new request for request ${req.url}`);
-    newRes = await rateLimitRequest(rateLimitReq, path);
+  
+  // Handle rate limiting (429)
+  if (res.status === 429) {
+    const waitTime = calculateRateLimitDelay(res);
+    console.log(Colors.yellow(`Rate Limited for ${req.url} - waiting ${waitTime}ms`));
+    await delay(waitTime);
+    console.log(`Retrying request for ${req.url}`);
+    return rateLimitRequest(rateLimitReq, routeCategory);
   }
 
-  return newRes;
+  return res;
 }
 
 export function ldAPIPostRequest(
   apiKey: string,
   domain: string,
   path: string,
-  body: any,
+  body: Record<string, unknown>,
   useBetaVersion = false,
 ) {
   const headers: Record<string, string> = {
@@ -95,7 +238,7 @@ export function ldAPIPatchRequest(
   apiKey: string,
   domain: string,
   path: string,
-  body: any,
+  body: Record<string, unknown> | Array<Record<string, unknown>>,
 ) {
   const req = new Request(
     `https://${domain}/api/v2/${path}`,
@@ -113,7 +256,7 @@ export function ldAPIPatchRequest(
   return req;
 }
 
-export function buildPatch(key: string, op: string, value: any) {
+export function buildPatch(key: string, op: string, value: unknown) {
   return {
     path: "/" + key,
     op,
@@ -129,20 +272,20 @@ export interface RuleClause {
 export interface Rule {
   clauses: RuleClause[];
   _id: string;
-  generation: number;
-  deleted: boolean;
-  version: number;
-  ref: string;
+  _generation: number;
+  _deleted: boolean;
+  _version: number;
+  _ref: string;
   [key: string]: unknown;
 }
 
 export function buildRules(
   rules: Rule[],
   env?: string,
-): { path: string; op: string; value: any }[] {
-  const newRules: { path: string; op: string; value: any }[] = [];
+): { path: string; op: string; value: unknown }[] {
+  const newRules: { path: string; op: string; value: unknown }[] = [];
   const path = env ? `${env}/rules/-` : "rules/-";
-  rules.map(({ clauses, _id, generation, deleted, version, ref, ...rest }) => {
+  rules.map(({ clauses, _id, _generation, _deleted, _version, _ref, ...rest }) => {
     const newRule = rest;
     const newClauses = { clauses: clauses.map(({ _id, ...rest }) => rest) };
     Object.assign(newRule, newClauses);
@@ -155,7 +298,7 @@ export function buildRules(
 export async function writeSourceData(
   projPath: string,
   dataType: string,
-  data: any,
+  data: unknown,
 ) {
   return await writeJson(`${projPath}/${dataType}.json`, data);
 }
@@ -181,7 +324,7 @@ export function ldAPIRequest(apiKey: string, domain: string, path: string, useBe
   return req;
 }
 
-async function writeJson(filePath: string, o: any) {
+async function writeJson(filePath: string, o: unknown) {
   try {
     await Deno.writeTextFile(filePath, JSON.stringify(o, null, 2));
   } catch (e) {
@@ -238,22 +381,24 @@ function parseCSVFlags(csvContent: string): ImportFlag[] {
       throw new Error(`Line ${i + 1}: Expected ${headers.length} columns, got ${values.length}`);
     }
     
-    const flag: any = {};
+    const rawFlag: Record<string, string> = {};
     headers.forEach((header, index) => {
-      flag[header] = values[index];
+      rawFlag[header] = values[index];
     });
     
-    // Parse variations
-    flag.variations = parseCSVVariations(flag.variations, flag.kind);
-    flag.defaultOnVariation = parseCSVValue(flag.defaultOnVariation, flag.kind);
-    flag.defaultOffVariation = parseCSVValue(flag.defaultOffVariation, flag.kind);
+    // Parse variations and build the ImportFlag
+    const parsedFlag: ImportFlag = {
+      key: rawFlag.key,
+      name: rawFlag.name,
+      description: rawFlag.description,
+      kind: rawFlag.kind as ImportFlag['kind'],
+      variations: parseCSVVariations(rawFlag.variations, rawFlag.kind),
+      defaultOnVariation: parseCSVValue(rawFlag.defaultOnVariation, rawFlag.kind),
+      defaultOffVariation: parseCSVValue(rawFlag.defaultOffVariation, rawFlag.kind),
+      tags: rawFlag.tags ? rawFlag.tags.split(',').map((tag: string) => tag.trim()).filter((tag: string) => tag) : undefined,
+    };
     
-    // Parse tags
-    if (flag.tags) {
-      flag.tags = flag.tags.split(',').map((tag: string) => tag.trim()).filter((tag: string) => tag);
-    }
-    
-    flags.push(flag as ImportFlag);
+    flags.push(parsedFlag);
   }
   
   return flags;
@@ -291,11 +436,11 @@ function parseCSVLine(line: string): string[] {
   return result;
 }
 
-function parseCSVVariations(variationsStr: string, kind: string): (boolean | string | number | any)[] {
+function parseCSVVariations(variationsStr: string, kind: string): (boolean | string | number | Record<string, unknown>)[] {
   switch (kind) {
     case 'boolean':
     case 'number':
-    case 'string':
+    case 'string': {
       const variations = variationsStr.split(',').map((v: string) => v.trim());
       if (kind === 'boolean') {
         return variations.map((v: string) => v === 'true');
@@ -304,6 +449,7 @@ function parseCSVVariations(variationsStr: string, kind: string): (boolean | str
       } else {
         return variations;
       }
+    }
     case 'json':
       // For JSON, we need to handle the case where variations contain multiple JSON objects
       // The variationsStr should be in format: {"obj1"},{"obj2"},{"obj3"}
@@ -337,7 +483,7 @@ function parseCSVVariations(variationsStr: string, kind: string): (boolean | str
   }
 }
 
-function parseCSVValue(value: string, kind: string): any {
+function parseCSVValue(value: string, kind: string): boolean | string | number | Record<string, unknown> {
   switch (kind) {
     case 'boolean':
       return value === 'true';
@@ -411,13 +557,13 @@ export function validateFlagData(flags: ImportFlag[]): { valid: boolean; errors:
 }
 
 export function convertToLaunchDarklyFlag(importFlag: ImportFlag): LaunchDarklyFlag {
-  const variations = importFlag.variations.map((v: any) => ({ value: v }));
+  const variations = importFlag.variations.map((v) => ({ value: v }));
   
   // Find indices for default variations
-  const onIndex = importFlag.variations.findIndex((v: any) => 
+  const onIndex = importFlag.variations.findIndex((v) => 
     importFlag.kind === 'json' ? JSON.stringify(v) === JSON.stringify(importFlag.defaultOnVariation) : v === importFlag.defaultOnVariation
   );
-  const offIndex = importFlag.variations.findIndex((v: any) => 
+  const offIndex = importFlag.variations.findIndex((v) => 
     importFlag.kind === 'json' ? JSON.stringify(v) === JSON.stringify(importFlag.defaultOffVariation) : v === importFlag.defaultOffVariation
   );
   
@@ -448,7 +594,7 @@ export async function createFlagViaAPI(
   const startTime = Date.now();
   
   try {
-    const request = ldAPIPostRequest(apiKey, domain, `flags/${projectKey}`, flag);
+    const request = ldAPIPostRequest(apiKey, domain, `flags/${projectKey}`, flag as unknown as Record<string, unknown>);
     const response = await rateLimitRequest(request, "flags");
     
     if (response.ok) {
@@ -556,7 +702,7 @@ export const createView = async (
   view: View
 ): Promise<ViewOperationResult> => {
   try {
-    const req = ldAPIPostRequest(apiKey, domain, `projects/${projectKey}/views`, view, true);
+    const req = ldAPIPostRequest(apiKey, domain, `projects/${projectKey}/views`, view as unknown as Record<string, unknown>, true);
     const response = await rateLimitRequest(req, 'views');
     
     return isViewCreationSuccess(response.status)
@@ -570,7 +716,7 @@ export const createView = async (
 /**
  * Extracts views from API response data
  */
-const extractViewsFromResponse = (data: any): View[] => 
+const extractViewsFromResponse = (data: { items?: View[] }): View[] => 
   data.items || [];
 
 /**
