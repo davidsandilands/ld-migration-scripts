@@ -7,6 +7,12 @@ import {
   convertToLaunchDarklyFlag,
   createFlagViaAPI,
   generateImportReport,
+  ldAPIRequest,
+  ldAPIPatchRequest,
+  rateLimitRequest,
+  buildPatch,
+  buildRules,
+  type Rule,
 } from "../../utils/utils.ts";
 import type { ImportFlag, ImportResult } from "../../types/deno.d.ts";
 
@@ -28,6 +34,141 @@ const inputArgs: Arguments = yargs(Deno.args)
   .demandOption(["f", "p"])
   .describe("domain", "LaunchDarkly domain (default: app.launchdarkly.com)")
   .parse() as Arguments;
+
+/**
+ * Gets existing environments from the target LaunchDarkly project
+ */
+async function getExistingEnvironments(apiKey: string, domain: string, projectKey: string): Promise<string[]> {
+  const req = ldAPIRequest(apiKey, domain, `projects/${projectKey}/environments`);
+  const response = await rateLimitRequest(req, 'environments');
+  if (response.status === 200) {
+    const data = await response.json();
+    return data.items.map((env: any) => env.key);
+  }
+  return [];
+}
+
+/**
+ * Builds patch operations for an environment configuration
+ * Works with the same structure as LD-to-LD migration script
+ */
+function buildEnvironmentPatches(envKey: string, envConfig: any): any[] {
+  const patches: any[] = [];
+  
+  // Filter out internal fields like the LD-to-LD script does
+  const parsedData: Record<string, any> = Object.keys(envConfig)
+    .filter((key) => !key.includes("salt"))
+    .filter((key) => !key.includes("version"))
+    .filter((key) => !key.includes("lastModified"))
+    .filter((key) => !key.includes("_environmentName"))
+    .filter((key) => !key.includes("_site"))
+    .filter((key) => !key.includes("_summary"))
+    .filter((key) => !key.includes("sel"))
+    .filter((key) => !key.includes("access"))
+    .filter((key) => !key.includes("_debugEventsUntilDate"))
+    .filter((key) => !key.startsWith("_"))
+    .filter((key) => !key.startsWith("-"))
+    .reduce((cur, key) => {
+      return Object.assign(cur, { [key]: envConfig[key] });
+    }, {});
+  
+  // Build patches for each field
+  Object.keys(parsedData).forEach((key) => {
+    if (key === "rules") {
+      // Handle rules specially - convert to LaunchDarkly Rule format
+      const rules = parsedData[key];
+      if (Array.isArray(rules)) {
+        const ldRules: Rule[] = rules.map((rule: any, index: number) => {
+          const ldRule: any = {
+            _id: `rule-${index}`,
+            _generation: 0,
+            _deleted: false,
+            clauses: (rule.clauses || []).map((clause: any, clauseIndex: number) => ({
+              _id: `clause-${index}-${clauseIndex}`,
+              attribute: clause.attribute,
+              op: clause.op,
+              values: clause.values,
+              negate: clause.negate || false,
+            })),
+            trackEvents: rule.trackEvents || false,
+          };
+          
+          // Add variation or rollout (but not both)
+          if (rule.variation !== undefined) {
+            ldRule.variation = rule.variation;
+          } else if (rule.rollout) {
+            ldRule.rollout = rule.rollout;
+          }
+          
+          return ldRule as Rule;
+        });
+        patches.push(...buildRules(ldRules, `environments/${envKey}`));
+      }
+    } else {
+      patches.push(
+        buildPatch(
+          `environments/${envKey}/${key}`,
+          "replace",
+          parsedData[key]
+        )
+      );
+    }
+  });
+  
+  return patches;
+}
+
+/**
+ * Applies environment configuration to a flag
+ */
+async function applyEnvironmentConfig(
+  apiKey: string,
+  domain: string,
+  projectKey: string,
+  flagKey: string,
+  envKey: string,
+  envConfig: any,
+  dryRun: boolean,
+  retryCount: number = 0
+): Promise<boolean> {
+  const patches = buildEnvironmentPatches(envKey, envConfig);
+  
+  if (patches.length === 0) {
+    return true;
+  }
+  
+  if (dryRun) {
+    console.log(Colors.gray(`      [DRY RUN] Would apply ${patches.length} patch(es) for environment ${envKey}`));
+    return true;
+  }
+  
+  try {
+    const patchReq = ldAPIPatchRequest(
+      apiKey,
+      domain,
+      `flags/${projectKey}/${flagKey}`,
+      patches
+    );
+    
+    const response = await rateLimitRequest(patchReq, 'flags');
+    
+    if (response.status === 200 || response.status === 201) {
+      return true;
+    } else if (response.status === 404 && retryCount < 2) {
+      // Environment might not be ready yet, retry after delay
+      console.log(Colors.yellow(`      ⏳ ${envKey}: Environment not ready, retrying in 3s... (attempt ${retryCount + 1}/2)`));
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      return await applyEnvironmentConfig(apiKey, domain, projectKey, flagKey, envKey, envConfig, dryRun, retryCount + 1);
+    } else {
+      const errorText = await response.text().catch(() => response.statusText);
+      console.log(Colors.red(`      ❌ ${envKey}: Failed to apply config (HTTP ${response.status}): ${errorText}`));
+      return false;
+    }
+  } catch (error) {
+    console.log(Colors.red(`      ❌ ${envKey}: Error applying config: ${error instanceof Error ? error.message : String(error)}`));
+    return false;
+  }
+}
 
 async function main() {
   try {
@@ -131,6 +272,18 @@ async function main() {
         }
       }
       
+      // Check for environment configurations in dry run
+      let envConfigCount = 0;
+      for (const flag of flags) {
+        if (flag.environments && typeof flag.environments === 'object') {
+          envConfigCount += Object.keys(flag.environments).length;
+        }
+      }
+      
+      if (envConfigCount > 0) {
+        console.log(`\n🌍 Environment configurations: ${envConfigCount} environment(s) would be configured`);
+      }
+      
       console.log(`\n✅ Dry run completed. ${flags.length} flags would be created.`);
       return;
     }
@@ -139,33 +292,116 @@ async function main() {
     const apiKey = await getDestinationApiKey();
     const domain = inputArgs.domain || "app.launchdarkly.com";
     
+    // Get existing environments in target project
+    console.log("🔍 Checking target project environments...");
+    const existingEnvs = await getExistingEnvironments(apiKey, domain, inputArgs.project);
+    console.log(`   Found environments: ${existingEnvs.length > 0 ? existingEnvs.join(', ') : 'none'}\n`);
+    
     // Import flags
     console.log("🚀 Starting flag import...\n");
     const results: ImportResult[] = [];
     
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
-      console.log(`[${i + 1}/${flags.length}] Creating flag: ${Colors.cyan(flag.key)}`);
+      console.log(`[${i + 1}/${flags.length}] Processing flag: ${Colors.cyan(flag.key)}`);
       
+      let flagCreated = false;
+      let flagAlreadyExisted = false;
+      let createdFlagKey = flag.key;
+      
+      // Check if flag already exists
       try {
-        const ldFlag = convertToLaunchDarklyFlag(flag);
-        const result = await createFlagViaAPI(apiKey, domain, inputArgs.project, ldFlag);
-        results.push(result);
+        const checkFlagReq = ldAPIRequest(
+          apiKey,
+          domain,
+          `flags/${inputArgs.project}/${flag.key}`
+        );
+        const checkFlagResp = await rateLimitRequest(checkFlagReq, 'flags');
         
-        if (result.success) {
-          console.log(`   ✅ Created successfully (${result.timing}ms)`);
-        } else {
-          console.log(`   ❌ Failed: ${result.error}`);
+        if (checkFlagResp.status === 200) {
+          // Flag already exists - skip creation but still apply environment configs
+          flagCreated = true;
+          flagAlreadyExisted = true;
+          console.log(Colors.gray(`   ⚠️  Flag already exists, will update environment configurations...`));
+        } else if (checkFlagResp.status === 404) {
+          // Flag doesn't exist, we'll create it
+          flagAlreadyExisted = false;
         }
-        // Rate limiting is handled automatically by rateLimitRequest based on response headers
       } catch (error) {
-        const result: ImportResult = {
+        // If check fails, proceed with creation attempt
+        console.log(Colors.gray(`   Could not check if flag exists, will attempt creation...`));
+      }
+      
+      // Create flag if it doesn't exist
+      if (!flagAlreadyExisted) {
+        try {
+          const ldFlag = convertToLaunchDarklyFlag(flag);
+          const result = await createFlagViaAPI(apiKey, domain, inputArgs.project, ldFlag);
+          results.push(result);
+          
+          if (result.success) {
+            flagCreated = true;
+            console.log(`   ✅ Created successfully (${result.timing}ms)`);
+          } else {
+            // Check if it's a conflict error (flag was created between check and creation)
+            if (result.error && result.error.includes('409') || result.error.includes('conflict')) {
+              flagCreated = true;
+              flagAlreadyExisted = true;
+              console.log(Colors.gray(`   ⚠️  Flag was created by another process, will update environment configurations...`));
+            } else {
+              console.log(`   ❌ Failed: ${result.error}`);
+              results.push(result);
+              continue; // Skip environment configs if flag creation failed
+            }
+          }
+        } catch (error) {
+          const result: ImportResult = {
+            key: flag.key,
+            success: false,
+            error: error instanceof Error ? error.message : String(error)
+          };
+          results.push(result);
+          console.log(`   ❌ Error: ${result.error}`);
+          continue; // Skip environment configs if flag creation failed
+        }
+      } else {
+        // Flag already existed - add success result
+        results.push({
           key: flag.key,
-          success: false,
-          error: error instanceof Error ? error.message : String(error)
-        };
-        results.push(result);
-        console.log(`   ❌ Error: ${result.error}`);
+          success: true,
+          timing: 0
+        });
+      }
+      
+      // Apply environment configurations if flag exists (created or already existed)
+      if (flagCreated && flag.environments && typeof flag.environments === 'object') {
+        const envKeys = Object.keys(flag.environments);
+        if (envKeys.length > 0) {
+          console.log(`   🌍 Applying environment configurations...`);
+          
+          for (const envKey of envKeys) {
+            // Check if environment exists in target project
+            if (!existingEnvs.includes(envKey)) {
+              console.log(Colors.yellow(`      ⚠️  ${envKey}: Environment not found in target project, skipping`));
+              continue;
+            }
+            
+            const envConfig = flag.environments[envKey];
+            const success = await applyEnvironmentConfig(
+              apiKey,
+              domain,
+              inputArgs.project,
+              createdFlagKey,
+              envKey,
+              envConfig,
+              false
+            );
+            
+            if (success) {
+              console.log(Colors.green(`      ✅ ${envKey}: Configuration applied`));
+            }
+          }
+        }
       }
     }
 

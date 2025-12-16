@@ -23,14 +23,14 @@ The PostHog migration process consists of two steps:
 ```bash
 # Export flags from PostHog
 deno run --allow-net --allow-read --allow-write \
-  src/scripts/third-party-migrations/providers/posthog/export_from_posthog.ts \
+  src/scripts/third-party-migrations/providers/posthog/source_from_posthog.ts \
   -k YOUR_POSTHOG_API_KEY \
   -p YOUR_POSTHOG_PROJECT_ID \
   -o data/third-party-migrations/import-files/posthog-flags.json
 
 # Dry run first (recommended)
 deno run --allow-net --allow-read --allow-write \
-  src/scripts/third-party-migrations/providers/posthog/export_from_posthog.ts \
+  src/scripts/third-party-migrations/providers/posthog/source_from_posthog.ts \
   -k YOUR_POSTHOG_API_KEY \
   -p YOUR_POSTHOG_PROJECT_ID \
   -o data/third-party-migrations/import-files/posthog-flags.json \
@@ -88,7 +88,7 @@ deno task workflow -f workflow-posthog-migrate.yaml
 
 ## Command Line Arguments
 
-### export_from_posthog.ts
+### source_from_posthog.ts
 
 - `-k, --api-key`: PostHog API key - **Required**
 - `-p, --project-id`: PostHog project ID (optional if only one project)

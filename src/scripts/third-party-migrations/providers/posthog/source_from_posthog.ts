@@ -3,13 +3,13 @@ import * as Colors from "https://deno.land/std@0.149.0/fmt/colors.ts";
 import { ensureDirSync } from "https://deno.land/std@0.149.0/fs/mod.ts";
 import type { ImportFlag } from "../../../../types/deno.d.ts";
 import type { PostHogFlag, PostHogApiResponse, PostHogFilters } from "./types.ts";
+import { getPostHogApiKey } from "../../../../utils/api_keys.ts";
 
 type PostHogRegion = "us" | "eu";
 type PrefixType = "flag" | "project";
 
 interface Arguments {
-  apiKey: string;
-  projectId?: string;
+  projKey?: string;
   dryRun: boolean;
   region: PostHogRegion;
   projectPrefix?: string;
@@ -52,8 +52,7 @@ interface EnvironmentConfig {
 }
 
 const inputArgs: Arguments = yargs(Deno.args)
-  .alias("k", "api-key")
-  .alias("p", "project-id")
+  .alias("p", "projKey")
   .alias("d", "dry-run")
   .alias("r", "region")
   .alias("pp", "project-prefix")
@@ -66,11 +65,10 @@ const inputArgs: Arguments = yargs(Deno.args)
   .boolean("d")
   .boolean("sp")
   .boolean("se")
-  .demandOption(["k", "r"])
+  .demandOption(["r"])
   .choices("r", ["us", "eu"])
   .choices("pt", ["flag", "project"])
-  .describe("k", "PostHog API key")
-  .describe("p", "PostHog project ID or name (optional if only one project, or use --environments)")
+  .describe("p", "PostHog project key or name (optional if only one project, or use --environments)")
   .describe("d", "Dry run mode - preview without exporting")
   .describe("r", "PostHog region: 'us' or 'eu' (required)")
   .describe("pp", "Project prefix pattern (e.g., 'prod-' or 'dev-') to fetch from multiple projects")
@@ -746,7 +744,7 @@ async function exportForEnvironment(
     console.log(`   Fetching flags with prefix '${prefix}'...`);
     
     if (!projectId) {
-      throw new Error(`Project ID or name required when using flag prefix mode. Use -p or --project-id.`);
+      throw new Error(`Project key or name required when using flag prefix mode. Use -p or --projKey.`);
     }
     
     // Resolve project ID if name was provided
@@ -817,7 +815,8 @@ async function getFlagsWithEnvironmentConfig(
   region: PostHogRegion,
   prefixType: PrefixType,
   flagPrefix?: string,
-  stripPrefix?: boolean
+  stripPrefix?: boolean,
+  useEnvironmentPrefix?: boolean
 ): Promise<{ flags: PostHogFlag[]; flagPrefix: string }> {
   const prefix = `${env}-`;
   let flags: PostHogFlag[] = [];
@@ -825,7 +824,18 @@ async function getFlagsWithEnvironmentConfig(
   if (prefixType === "project") {
     let matchingProjects: Array<{ id: string; name: string }> = [];
     
-    if (projectId) {
+    // When using --environments, ignore projectId and search by environment prefix
+    if (useEnvironmentPrefix) {
+      const projects = await fetchPostHogProjects(apiKey, region);
+      matchingProjects = projects.filter(p => 
+        p.name.toLowerCase().startsWith(prefix.toLowerCase())
+      );
+      
+      if (matchingProjects.length === 0) {
+        console.log(`   ⚠️  No project found matching prefix '${prefix}'`);
+        return { flags: [], flagPrefix: prefix };
+      }
+    } else if (projectId) {
       const projects = await fetchPostHogProjects(apiKey, region);
       const targetProject = projects.find(p => 
         p.id === projectId || p.name.toLowerCase() === projectId.toLowerCase()
@@ -852,7 +862,7 @@ async function getFlagsWithEnvironmentConfig(
     }
   } else {
     if (!projectId) {
-      throw new Error(`Project ID or name required when using flag prefix mode.`);
+      throw new Error(`Project key or name required when using flag prefix mode.`);
     }
     
     const projects = await fetchPostHogProjects(apiKey, region);
@@ -896,7 +906,10 @@ function mergeEnvironmentData(
   for (const [env, flags] of environmentFlags.entries()) {
     for (const postHogFlag of flags) {
       const originalKey = postHogFlag.key || postHogFlag.id?.toString() || "";
-      const processedKey = processFlagKey(originalKey, flagPrefix, stripPrefix);
+      // Use the environment-specific prefix for matching (e.g., "dev-", "uat-")
+      const envPrefix = `${env}-`;
+      // When using flag prefix mode, we need to strip the env prefix to match the base key
+      const processedKey = processFlagKey(originalKey, envPrefix, stripPrefix);
       
       const flag = flagsMap.get(processedKey);
       if (!flag) {
@@ -919,6 +932,8 @@ async function main() {
     console.log(Colors.blue("📤 PostHog Flag Export Tool"));
     console.log("=====================================\n");
 
+    // Get API key from utility function
+    const apiKey = await getPostHogApiKey();
     const region = inputArgs.region;
     const baseUrl = getPostHogBaseUrl(region);
     
@@ -931,8 +946,8 @@ async function main() {
       throw new Error("--environments is required when using --prefix-type.");
     }
     
-    if (inputArgs.projectPrefix && inputArgs.projectId) {
-      throw new Error("Cannot specify both --project-id and --project-prefix. Use one or the other.");
+    if (inputArgs.projectPrefix && inputArgs.projKey) {
+      throw new Error("Cannot specify both --projKey and --project-prefix. Use one or the other.");
     }
     
     if (inputArgs.environments && (inputArgs.projectPrefix || inputArgs.flagPrefix)) {
@@ -942,16 +957,16 @@ async function main() {
     if (inputArgs.dryRun) {
       console.log(Colors.yellow("🔍 DRY RUN MODE - No data will be exported\n"));
       console.log("Would fetch flags from PostHog with:");
-      console.log(`  API Key: ${inputArgs.apiKey.substring(0, 10)}...`);
+      console.log(`  API Key: ${apiKey.substring(0, 10)}...`);
       console.log(`  Region: ${region} (${baseUrl})`);
       
       if (inputArgs.environments) {
         const envs = inputArgs.environments.split(",").map(e => e.trim());
         const primaryEnv = inputArgs.primaryEnvironment || envs[0];
         const projectIdentifier = await getProjectIdentifier(
-          inputArgs.apiKey,
+          apiKey,
           region,
-          inputArgs.projectId,
+          inputArgs.projKey,
           primaryEnv,
           inputArgs.prefixType
         );
@@ -960,24 +975,24 @@ async function main() {
         console.log(`  Prefix Type: ${inputArgs.prefixType}`);
         console.log(`  Strip Prefix: ${inputArgs.stripPrefix ? "enabled" : "disabled"}`);
         console.log(`  Skip Environments: ${inputArgs.skipEnvironments ? "yes (flags only)" : "no (with environment data)"}`);
-        if (inputArgs.projectId) {
-          console.log(`  Project ID: ${inputArgs.projectId} (targeting specific project)`);
+        if (inputArgs.projKey) {
+          console.log(`  Project Key: ${inputArgs.projKey} (targeting specific project)`);
         } else if (inputArgs.prefixType === "project") {
-          console.log(`  Project ID: (auto-discover projects with prefix)`);
+          console.log(`  Project Key: (auto-discover projects with prefix)`);
         } else if (inputArgs.prefixType === "flag") {
-          console.log(`  Project ID: (required for flag prefix mode)`);
+          console.log(`  Project Key: (required for flag prefix mode)`);
         }
         console.log(`  Output: ./data/third-party-migrations/import-files/flags-${projectIdentifier}.json`);
       } else {
         const projectIdentifier = await getProjectIdentifier(
-          inputArgs.apiKey,
+          apiKey,
           region,
-          inputArgs.projectId,
+          inputArgs.projKey,
           undefined,
           undefined
         );
-      if (inputArgs.projectId) {
-        console.log(`  Project ID: ${inputArgs.projectId}`);
+      if (inputArgs.projKey) {
+        console.log(`  Project Key: ${inputArgs.projKey}`);
         }
         if (inputArgs.projectPrefix) {
           console.log(`  Project Prefix: ${inputArgs.projectPrefix}`);
@@ -1007,10 +1022,15 @@ async function main() {
         throw new Error(`Primary environment "${primaryEnv}" not found in environments list: ${environments.join(", ")}`);
       }
 
+      // When using flag prefix mode with environments, automatically strip prefixes
+      // so that prod-test1, dev-test1, uat-test1 all become "test1"
+      const shouldStripPrefix = Boolean(inputArgs.stripPrefix) || 
+        (inputArgs.prefixType === "flag" && Boolean(inputArgs.environments));
+      
       console.log(`🌍 Exporting flags for ${environments.length} environment(s): ${environments.join(", ")}`);
       console.log(`   Primary environment: ${primaryEnv} (for flag definitions)`);
       console.log(`   Prefix type: ${inputArgs.prefixType}`);
-      console.log(`   Strip prefix: ${inputArgs.stripPrefix ? "yes" : "no"}`);
+      console.log(`   Strip prefix: ${shouldStripPrefix ? "yes" : "no"}${shouldStripPrefix && !inputArgs.stripPrefix ? " (auto-enabled for flag prefix mode)" : ""}`);
       console.log(`   Include environments: ${inputArgs.skipEnvironments ? "no" : "yes"}\n`);
 
       // Get flags from primary environment for base definitions
@@ -1018,12 +1038,13 @@ async function main() {
       const primaryPrefix = `${primaryEnv}-`;
       const { flags: primaryFlagsData } = await getFlagsWithEnvironmentConfig(
         primaryEnv,
-        inputArgs.apiKey,
-        inputArgs.projectId,
+        apiKey,
+        inputArgs.projKey,
         region,
         inputArgs.prefixType,
         primaryPrefix,
-        inputArgs.stripPrefix
+        shouldStripPrefix,
+        true // useEnvironmentPrefix = true when using --environments
       );
       
       if (primaryFlagsData.length === 0) {
@@ -1034,14 +1055,14 @@ async function main() {
       
       // Transform primary flags to base ImportFlag format
       const primaryFlags = primaryFlagsData.map(flag => 
-        transformPostHogToLD(flag, primaryPrefix, inputArgs.stripPrefix)
+        transformPostHogToLD(flag, primaryPrefix, shouldStripPrefix)
       );
 
       // Determine project identifier and create output directory (consistent with import script expectations)
       const projectIdentifier = await getProjectIdentifier(
-        inputArgs.apiKey,
+        apiKey,
         region,
-        inputArgs.projectId,
+        inputArgs.projKey,
         primaryEnv,
         inputArgs.prefixType
       );
@@ -1067,12 +1088,13 @@ async function main() {
           console.log(`   📥 Fetching flags for environment '${env}'...`);
           const { flags: envFlags } = await getFlagsWithEnvironmentConfig(
             env,
-            inputArgs.apiKey,
-            inputArgs.projectId,
+            apiKey,
+            inputArgs.projKey,
             region,
             inputArgs.prefixType,
             `${env}-`,
-            inputArgs.stripPrefix
+            shouldStripPrefix,
+            true // useEnvironmentPrefix = true when using --environments
           );
           environmentFlagsMap.set(env, envFlags);
           console.log(`      Found ${envFlags.length} flags`);
@@ -1083,7 +1105,7 @@ async function main() {
           primaryFlags,
           environmentFlagsMap,
           primaryPrefix,
-          inputArgs.stripPrefix
+          shouldStripPrefix
         );
         
         // Export merged flags
@@ -1113,7 +1135,7 @@ async function main() {
     // Handle project prefix mode
     if (inputArgs.projectPrefix) {
       console.log(`📋 Fetching projects with prefix '${inputArgs.projectPrefix}'...`);
-      const projects = await fetchPostHogProjects(inputArgs.apiKey, region);
+      const projects = await fetchPostHogProjects(apiKey, region);
       const matchingProjects = projects.filter(p => 
         p.name.toLowerCase().startsWith(inputArgs.projectPrefix!.toLowerCase())
       );
@@ -1132,14 +1154,14 @@ async function main() {
       // Fetch flags from each matching project
       for (const projectId of projectIds) {
         console.log(`📥 Fetching flags from project ${projectId}...`);
-        const flags = await fetchPostHogFlags(inputArgs.apiKey, projectId, region);
+        const flags = await fetchPostHogFlags(apiKey, projectId, region);
         allFlags.push(...flags);
         console.log(`   Found ${flags.length} flags\n`);
       }
     } else {
       // Single project mode
       console.log(`📥 Fetching flags from PostHog (${region} region)...`);
-      allFlags = await fetchPostHogFlags(inputArgs.apiKey, inputArgs.projectId, region);
+      allFlags = await fetchPostHogFlags(apiKey, inputArgs.projKey, region);
     }
 
     // Filter by flag prefix if specified
@@ -1166,13 +1188,13 @@ async function main() {
     console.log(`✅ Transformed ${ldFlags.length} flags\n`);
 
     // Determine project identifier and create output directory (consistent with import script expectations)
-    const projectIdentifier = await getProjectIdentifier(
-      inputArgs.apiKey,
-      region,
-      inputArgs.projectId,
-      undefined,
-      undefined
-    );
+        const projectIdentifier = await getProjectIdentifier(
+          apiKey,
+          region,
+          inputArgs.projKey,
+          undefined,
+          undefined
+        );
     const importFilesDir = `./data/third-party-migrations/import-files/`;
     ensureDirSync(importFilesDir);
     const outputPath = `${importFilesDir}flags-${projectIdentifier}.json`;

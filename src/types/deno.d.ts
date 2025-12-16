@@ -28,6 +28,7 @@ export interface ImportFlag {
   defaultOnVariation: boolean | string | number | any;
   defaultOffVariation: boolean | string | number | any;
   tags?: string[];
+  environments?: Record<string, any>;
 }
 
 export interface LaunchDarklyFlag {
